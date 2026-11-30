@@ -10,7 +10,7 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NL3 REQUIRED IMPORTED_TARGET libnl-3.0 libnl-genl-3.0)
-pkg_check_modules(MSQUIC REQUIRED IMPORTED_TARGET msquic>=2.6.2)
+pkg_check_modules(MSQUIC REQUIRED IMPORTED_TARGET msquic>=2.6.4)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
 	"msg/LinkMetrics.msg"

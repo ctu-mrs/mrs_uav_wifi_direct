@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build the Wi-Fi Direct support deb from released MsQuic sources as a normal user.
 # Select the MsQuic release here, or set MSQUIC_VERSION in the build environment.
-MSQUIC_VERSION=${MSQUIC_VERSION:-2.6.3}
+MSQUIC_VERSION=${MSQUIC_VERSION:-2.6.4}
 SUPPORT_PACKAGE=mrs-uav-wifi-direct-support
 set -euo pipefail
 umask 022
 
 wifi_arch=$(dpkg --print-architecture)
 wifi_multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
-wifi_version=${MSQUIC_VERSION}-mrs11
+wifi_version=$MSQUIC_VERSION
 wifi_ci=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 wifi_output=${1:?Usage: .ci/build_support_package.sh ARTIFACTS_FOLDER}
 wifi_jobs=${MRS_BUILD_JOBS:-$(nproc)}
@@ -66,13 +66,14 @@ cat >"$wifi_dkms/source.sh" <<'SOURCE'
 #!/usr/bin/env bash
 # Download the exact source version using the system's trusted apt repositories.
 fetch_source() {
-	local package=$1 version=$2 destination=$3 work source_file
+	local package=$1 version=$2 destination=$3 snapshot=${4:-} work source_file
 	[[ $package =~ ^[a-z0-9][a-z0-9.+-]*$ && $version =~ ^[A-Za-z0-9.+:~_-]+$ ]] || return 1
 	work=$(mktemp -d)
 	mkdir -p "$work/repos" "$work/lists/partial"
 	local options=(-o "Dir::Etc::sourceparts=$work/repos" -o Dir::Etc::sourcelist=/dev/null
 		-o "Dir::State::lists=$work/lists" -o "Dir::Cache::pkgcache=$work/pkgcache.bin"
-		-o "Dir::Cache::srcpkgcache=$work/srcpkgcache.bin" -o APT::Get::AllowUnauthenticated=false)
+		-o "Dir::Cache::srcpkgcache=$work/srcpkgcache.bin" -o APT::Get::AllowUnauthenticated=false
+		-o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
 	# Copy repository URLs and signing settings into a temporary source-only list.
 	# The system's apt configuration stays available for ordinary package updates.
 	for source_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
@@ -90,8 +91,20 @@ fetch_source() {
 	done
 	apt-get "${options[@]}" update || printf 'Some source repositories are unavailable; trying the authenticated indexes that were downloaded.\n' >&2
 	if ! (cd "$work" && apt-get "${options[@]}" source --download-only --only-source "$package=$version"); then
-		rm -rf -- "$work"
-		return 1
+		# An installed kernel may have been superseded in the live indexes. Retry
+		# the archive as it was when its binary package was installed. APT still
+		# authenticates the snapshot's Release and source checksums.
+		if [[ ! $snapshot =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+			rm -rf -- "$work"
+			return 1
+		fi
+		printf 'Retrying %s=%s using Ubuntu archive snapshot %s.\n' "$package" "$version" "$snapshot"
+		apt-get "${options[@]}" --snapshot "$snapshot" update ||
+			printf 'Some snapshot repositories are unavailable; trying the authenticated indexes that were downloaded.\n' >&2
+		if ! (cd "$work" && apt-get "${options[@]}" --snapshot "$snapshot" source --download-only --only-source "$package=$version"); then
+			rm -rf -- "$work"
+			return 1
+		fi
 	fi
 	local descriptions=("$work"/*.dsc)
 	if [[ ${#descriptions[@]} != 1 || ! -f ${descriptions[0]} ]] ||
@@ -109,7 +122,9 @@ PACKAGE_VERSION="@VERSION@"
 BUILT_MODULE_NAME[0]="cfg80211"
 BUILT_MODULE_LOCATION[0]="wireless"
 DEST_MODULE_LOCATION[0]="/updates/dkms"
-AUTOINSTALL="yes"
+# Kernel hooks and the retry timer run this optional build independently.
+# Missing source packages, headers or signing keys must never fail apt's DKMS hook.
+AUTOINSTALL=""
 MAKE[0]="bash build.sh $kernelver $kernel_source_dir"
 CLEAN="rm -rf wireless source"
 PRE_INSTALL="check-signing.sh $kernelver $dkms_tree/$PACKAGE_NAME/$PACKAGE_VERSION/$kernelver/$arch/module"
@@ -126,9 +141,6 @@ if [[ $wifi_needed == false || ! -f $kernel_source_dir/.config ]] ||
 	grep -qx 'CONFIG_CFG80211_REG_RELAX_NO_IR=y' "$kernel_source_dir/.config" ||
 	[[ $kernelver != "$(uname -r)" && ! -e /boot/vmlinuz-$kernelver ]]; then
 	BUILD_EXCLUSIVE_KERNEL='a^'
-	# DKMS checks AUTOINSTALL before trying a build. Empty also works with
-	# versions that treat any nonempty value, including "no", as enabled.
-	AUTOINSTALL=""
 fi
 DKMS
 sed -i "s/@VERSION@/$wifi_version/g" "$wifi_dkms/dkms.conf"
@@ -143,13 +155,20 @@ wifi_headers=${2:?Kernel headers required}
 source "$(dirname -- "$0")/source.sh"
 wifi_package='' wifi_source_version=''
 for wifi_image in "linux-modules-$wifi_kernel" "linux-image-unsigned-$wifi_kernel" "linux-image-$wifi_kernel"; do
-	if wifi_identity=$(dpkg-query -W -f='${source:Package} ${source:Version}' "$wifi_image" 2>/dev/null); then
-		read -r wifi_package wifi_source_version <<<"$wifi_identity"
-		[[ $wifi_package == *signed* ]] || break
+	if wifi_identity=$(dpkg-query -W -f='${db:Status-Status} ${source:Package} ${source:Version} ${db-fsys:Last-Modified}' "$wifi_image" 2>/dev/null); then
+		read -r wifi_status wifi_candidate wifi_candidate_version wifi_installed <<<"$wifi_identity"
+		if [[ $wifi_status == installed && -n $wifi_candidate_version && $wifi_candidate != *signed* ]]; then
+			wifi_package=$wifi_candidate wifi_source_version=$wifi_candidate_version
+			break
+		fi
 	fi
 done
 [[ -n $wifi_package && $wifi_package != *signed* ]] || { echo "Matching packaged kernel sources are required." >&2; exit 1; }
-fetch_source "$wifi_package" "$wifi_source_version" "$PWD/source"
+wifi_snapshot=''
+if [[ ${wifi_installed:-} =~ ^[0-9]+$ && $wifi_installed != 0 ]]; then
+	wifi_snapshot=$(date -u -d "@$wifi_installed" +%Y%m%dT%H%M%SZ)
+fi
+fetch_source "$wifi_package" "$wifi_source_version" "$PWD/source" "$wifi_snapshot"
 grep -q CONFIG_CFG80211_REG_RELAX_NO_IR source/net/wireless/chan.c
 grep -q REGULATORY_ENABLE_RELAX_NO_IR source/net/wireless/chan.c
 cp -a source/net/wireless wireless
@@ -229,7 +248,7 @@ SIGNING
 
 cat >"$wifi_dkms/refresh.sh" <<'REFRESH'
 #!/usr/bin/env bash
-# Refresh next-boot files after DKMS installs or removes the module.
+# Refresh module dependencies and initramfs after DKMS changes.
 set -euo pipefail
 wifi_kernel=${1:?Kernel release required}
 depmod -a "$wifi_kernel"
@@ -237,12 +256,153 @@ if [[ -f /boot/initrd.img-$wifi_kernel ]]; then update-initramfs -u -k "$wifi_ke
 REFRESH
 chmod 755 "$wifi_dkms/"*.sh
 
+# Retry optional kernel support after image/header installs and network recovery.
+install -d "$wifi_root/usr/lib/mrs-uav-wifi-direct"
+cat >"$wifi_root/usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules" <<'KERNEL_HELPER'
+#!/usr/bin/env bash
+# Build optional cfg80211 support without holding apt configuration hostage.
+set -euo pipefail
+umask 022
+wifi_name=mrs-uav-wifi-direct-support
+wifi_version=@VERSION@
+wifi_source=/usr/src/$wifi_name-$wifi_version
+wifi_logs=/var/log/mrs-uav-wifi-direct
+[[ ! -f /etc/dkms/no-autoinstall ]] || exit 0
+# The timer, package postinst and kernel hooks can overlap. Another invocation
+# will retry any targets skipped while a build is already in progress.
+exec 9>/run/lock/mrs-uav-wifi-direct-kernel.lock
+flock -n 9 || exit 0
+install -d "$wifi_logs"
+if ! dkms status -m "$wifi_name" -v "$wifi_version" | grep -q .; then
+	if ! dkms add -m "$wifi_name" -v "$wifi_version" >>"$wifi_logs/registration.log" 2>&1; then
+		printf 'Wi-Fi kernel registration deferred; see %s/registration.log.\n' "$wifi_logs" >&2
+		exit 0
+	fi
+fi
+wifi_current=$(uname -r)
+activate_kernel_support() {
+	[[ $1 == "$wifi_current" ]] || return 0
+	if [[ -r /sys/module/cfg80211/parameters/mrs_wifi_direct_relax_no_ir ]] &&
+		grep -Eq '^(Y|1)$' /sys/module/cfg80211/parameters/mrs_wifi_direct_relax_no_ir; then
+		return 0
+	fi
+	# Never unload a radio driver or restart the active supplicant. Loading an
+	# absent module is safe; an existing module stays until its users release it.
+	if [[ ! -d /sys/module/cfg80211 ]]; then
+		modprobe cfg80211 || printf 'Wi-Fi module activation deferred; automatic retry remains enabled.\n' >&2
+	else
+		printf 'Wi-Fi module prepared; preserving the active Wi-Fi driver.\n'
+	fi
+}
+wifi_targets=()
+if (($#)); then
+	wifi_targets=("$@")
+else
+	# Include deferred older images too: a later header/image hook must not
+	# silently abandon an earlier failed build when the latest kernel succeeds.
+	for wifi_path in /lib/modules/*; do
+		wifi_kernel=${wifi_path##*/}
+		[[ $wifi_kernel == "$wifi_current" || -e /boot/vmlinuz-$wifi_kernel ]] || continue
+		wifi_targets+=("$wifi_kernel")
+	done
+fi
+for wifi_kernel in "${wifi_targets[@]}"; do
+	[[ $wifi_kernel =~ ^[A-Za-z0-9.+_~-]+$ ]] || continue
+	wifi_log=$wifi_logs/$wifi_kernel.log
+	if [[ ! -f /lib/modules/$wifi_kernel/build/Module.symvers ]]; then
+		printf 'Kernel %s: Wi-Fi module deferred until its headers are installed.\n' "$wifi_kernel"
+		continue
+	fi
+	if ! (
+		kernelver=$wifi_kernel
+		kernel_source_dir=/lib/modules/$wifi_kernel/build
+		dkms_tree=/var/lib/dkms
+		arch=$(uname -m)
+		source "$wifi_source/dkms.conf"
+		[[ ${BUILD_EXCLUSIVE_KERNEL:-} != 'a^' ]]
+	); then
+		continue
+	fi
+	if dkms status -m "$wifi_name" -v "$wifi_version" -k "$wifi_kernel" | grep -q ': installed$'; then
+		activate_kernel_support "$wifi_kernel"
+		continue
+	fi
+	printf 'Preparing optional Wi-Fi module for %s (log: %s).\n' "$wifi_kernel" "$wifi_log"
+	if dkms install -m "$wifi_name" -v "$wifi_version" -k "$wifi_kernel" >"$wifi_log" 2>&1; then
+		printf 'Wi-Fi module installed for %s.\n' "$wifi_kernel"
+		activate_kernel_support "$wifi_kernel"
+	else
+		# DKMS reuses one build directory, so keep failure details before moving
+		# on to another target or retrying. Compilation/ABI/signing failures stay
+		# visible and never authorize installing an unchecked module.
+		wifi_build_log=/var/lib/dkms/$wifi_name/$wifi_version/build/make.log
+		if [[ -f $wifi_build_log ]]; then cp "$wifi_build_log" "$wifi_logs/$wifi_kernel.make.log"; fi
+		printf 'Wi-Fi module for %s deferred; automatic retry is enabled. See %s.\n' "$wifi_kernel" "$wifi_log" >&2
+	fi
+done
+# New DKMS installs mark the prior version inactive per kernel. Remove only
+# inactive versions; retain an installed fallback until its replacement works.
+for wifi_old_path in /var/lib/dkms/"$wifi_name"/*/source; do
+	[[ -L $wifi_old_path ]] || continue
+	wifi_old=${wifi_old_path%/source}
+	wifi_old=${wifi_old##*/}
+	[[ $wifi_old != "$wifi_version" ]] || continue
+	if wifi_old_status=$(dkms status -m "$wifi_name" -v "$wifi_old") &&
+		[[ $wifi_old_status != *': installed'* ]]; then
+		dkms remove -m "$wifi_name" -v "$wifi_old" --all >>"$wifi_logs/registration.log" 2>&1 || true
+	fi
+done
+KERNEL_HELPER
+chmod 755 "$wifi_root/usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules"
+sed -i "s/@VERSION@/$wifi_version/g" "$wifi_root/usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules"
+for wifi_hooks in postinst.d header_postinst.d; do
+	install -d "$wifi_root/etc/kernel/$wifi_hooks"
+	cat >"$wifi_root/etc/kernel/$wifi_hooks/mrs-wifi-direct-radio-support" <<'HOOK'
+#!/usr/bin/env bash
+# Kernel support is optional; leave apt usable while its prerequisites catch up.
+if [[ -x /usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules ]]; then
+	/usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules "${1:?Kernel release required}" ||
+		printf 'Wi-Fi kernel support deferred; the retry timer will try again.\n' >&2
+fi
+exit 0
+HOOK
+	chmod 755 "$wifi_root/etc/kernel/$wifi_hooks/mrs-wifi-direct-radio-support"
+done
+install -d "$wifi_root/usr/lib/systemd/system"
+cat >"$wifi_root/usr/lib/systemd/system/mrs-uav-wifi-direct-kernel.service" <<'SERVICE'
+[Unit]
+Description=Prepare optional Wi-Fi Direct kernel support
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/etc/dkms/no-autoinstall
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+SERVICE
+cat >"$wifi_root/usr/lib/systemd/system/mrs-uav-wifi-direct-kernel.timer" <<'TIMER'
+[Unit]
+Description=Retry deferred Wi-Fi Direct kernel support
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target
+TIMER
+
 # Build the distribution supplicant with the P2P patch and its normal features.
 # The distribution package supplies service files. The bundled executable's
 # library requirements are calculated below by dpkg-shlibdeps.
 wifi_wpa_source_version=$(dpkg-query -W -f='${source:Version}' wpasupplicant)
+wifi_wpa_installed=$(dpkg-query -W -f='${db-fsys:Last-Modified}' wpasupplicant)
+wifi_wpa_snapshot=$(date -u -d "@$wifi_wpa_installed" +%Y%m%dT%H%M%SZ)
 source "$wifi_dkms/source.sh"
-fetch_source wpa "$wifi_wpa_source_version" "$wifi_work/wpa"
+fetch_source wpa "$wifi_wpa_source_version" "$wifi_work/wpa" "$wifi_wpa_snapshot"
 patch --batch --fuzz=0 -d "$wifi_work/wpa" -p1 <"$wifi_ci/patches/wpasupplicant-concurrent-go.patch"
 cp "$wifi_work/wpa/debian/config/wpasupplicant/linux" "$wifi_work/wpa/wpa_supplicant/.config"
 export DEB_BUILD_MAINT_OPTIONS=hardening=+all
@@ -268,52 +428,15 @@ cat >"$wifi_root/DEBIAN/postinst" <<'POSTINST'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ ${1:-} == configure ]] || exit 0
-# Prepare this package's module without changing other DKMS drivers.
-prepare_kernel_modules() (
-	if [[ -f /etc/dkms/no-autoinstall ]]; then
-		printf 'Automatic DKMS installation is disabled by the administrator.\n'
-		exit 0
-	fi
-	wifi_name=mrs-uav-wifi-direct-support
-	wifi_version=@VERSION@
-	wifi_source=/usr/src/$wifi_name-$wifi_version
-	wifi_current=$(uname -r)
-	wifi_kernels=()
-	if ! dkms status -m "$wifi_name" -v "$wifi_version" | grep -q .; then dkms add -m "$wifi_name" -v "$wifi_version"; fi
-	# Header packages can outlive their kernel images. Prepare the running kernel
-	# and newest installed image, following the usual DKMS installation policy.
-	for wifi_path in /lib/modules/*; do
-		wifi_kernel=${wifi_path##*/}
-		[[ $wifi_kernel == "$wifi_current" || -e /boot/vmlinuz-$wifi_kernel ]] || continue
-		wifi_kernels+=("$wifi_kernel")
-	done
-	wifi_latest=$(printf '%s\n' "${wifi_kernels[@]}" | sort -V | tail -n 1)
-	wifi_targets=("$wifi_current")
-	if [[ -n $wifi_latest && $wifi_latest != "$wifi_current" ]]; then wifi_targets+=("$wifi_latest"); fi
-	for wifi_kernel in "${wifi_targets[@]}"; do
-		if [[ ! -f /lib/modules/$wifi_kernel/build/Module.symvers ]]; then
-			printf 'Kernel %s: module build deferred until its headers are installed.\n' "$wifi_kernel"
-			continue
-		fi
-		# Reuse the packaged eligibility check before invoking DKMS. This avoids
-		# reporting excluded radios/kernels as failed builds during installation.
-		if ! (
-			kernelver=$wifi_kernel
-			kernel_source_dir=/lib/modules/$wifi_kernel/build
-			dkms_tree=/var/lib/dkms
-			arch=$(uname -m)
-			source "$wifi_source/dkms.conf"
-			[[ -n $AUTOINSTALL ]]
-		); then
-			printf 'Kernel %s uses the distribution Wi-Fi module.\n' "$wifi_kernel"
-			continue
-		fi
-		# install builds this module when needed; autoinstall also processes other
-		# registered modules, even when -m and -v are supplied in DKMS 3.0.
-		dkms install -m "$wifi_name" -v "$wifi_version" -k "$wifi_kernel"
-	done
-)
-prepare_kernel_modules
+# Optional kernel support has its own retries; apt configuration must finish
+# even when the exact kernel sources are temporarily unavailable.
+if ! /usr/lib/mrs-uav-wifi-direct/prepare-kernel-modules; then
+	printf 'Wi-Fi kernel preparation deferred; the retry timer will try again.\n' >&2
+fi
+systemctl daemon-reload || true
+if [[ -d /run/systemd/system ]]; then
+	systemctl enable --now mrs-uav-wifi-direct-kernel.timer || true
+fi
 # Configure the existing Wi-Fi services once for the local UAV user.
 setup_wifi() (
 set -euo pipefail
@@ -455,7 +578,7 @@ fi
 	});
 	EOF
 	cat >"$wifi_work/restart" <<-EOF
-	# Apply the replacement Wi-Fi executable at reboot, preserving the live AP link.
+	# Preserve the active AP connection while replacing the Wi-Fi executable.
 	\$nrconf{override_rc}{qr(^\\Q$wifi_service\\E\$)} = 0;
 	EOF
 	# Verify syntax before replacing either persistent file or changing membership.
@@ -521,8 +644,10 @@ fi
 	wifi_success=true
 	printf 'Wi-Fi permissions configured. Log out and log in to activate %s membership.\n' "$wifi_group"
 )
-setup_wifi
-printf 'Wi-Fi Direct support installed. Reboot to use the updated Wi-Fi executable and kernel support.\n'
+if ! bash -euo pipefail -c "$(declare -f setup_wifi); setup_wifi"; then
+	printf 'Automatic Wi-Fi permissions setup was skipped; see the diagnostics above.\n' >&2
+fi
+printf 'Wi-Fi Direct support installed. Deferred kernel preparation will retry automatically.\n'
 POSTINST
 cat >"$wifi_root/DEBIAN/prerm" <<'PRERM'
 #!/usr/bin/env bash
@@ -631,6 +756,10 @@ case ${1:-} in
 	*) exit 0 ;;
 esac
 [[ ${1:-} != rollback-setup ]] || exit 0
+if [[ -d /run/systemd/system ]]; then
+	systemctl disable --now mrs-uav-wifi-direct-kernel.timer || true
+	systemctl stop mrs-uav-wifi-direct-kernel.service || true
+fi
 if [[ -d /var/lib/dkms/mrs-uav-wifi-direct-support/@VERSION@ ]]; then
 	dkms remove -m mrs-uav-wifi-direct-support -v @VERSION@ --all
 fi
@@ -664,7 +793,7 @@ Section: libs
 Priority: optional
 Architecture: $wifi_arch
 Maintainer: Vojtech Vrba <vrba.vojtech@fel.cvut.cz>
-Depends: $wifi_depends, dkms, dpkg-dev, make, gcc, binutils, patch, kmod,
+Depends: $wifi_depends, dkms, dpkg-dev, make, gcc, binutils, patch, kmod, util-linux,
  libelf-dev, mokutil, openssl, initramfs-tools, linux-firmware, wireless-regdb,
  iw, iproute2, systemd, polkitd, passwd,
  wpasupplicant, $wifi_headers
